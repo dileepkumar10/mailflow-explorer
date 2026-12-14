@@ -52,12 +52,20 @@ export function pointerToViewPoint(
   }
 }
 
-export function fitCamera(nodes:readonly TopologyNode[], aspectRatio:number):CameraViewBox {
+export function selectCameraNodes(nodes:readonly TopologyNode[],pathNodeIds:readonly string[]):TopologyNode[] {
+  const active = new Set(pathNodeIds)
+  const focused = nodes.filter(node => active.has(node.id))
+  return focused.length > 0 ? focused : nodes.slice(0,1)
+}
+
+export function fitCamera(
+  nodes:readonly TopologyNode[],aspectRatio:number,routePoints:readonly Point2D[] = [],
+):CameraViewBox {
   if (nodes.length === 0) return DEFAULT_CAMERA
-  const minX = Math.min(...nodes.map(node => node.x)) - 120
-  const maxX = Math.max(...nodes.map(node => node.x)) + 120
-  const minY = Math.min(...nodes.map(node => node.y)) - 190
-  const maxY = Math.max(...nodes.map(node => node.y)) + 90
+  const minX = Math.min(...nodes.map(node => node.x - 190),...routePoints.map(point => point.x - 24))
+  const maxX = Math.max(...nodes.map(node => node.x + 190),...routePoints.map(point => point.x + 24))
+  const minY = Math.min(...nodes.map(node => node.y - 250),...routePoints.map(point => point.y - 24))
+  const maxY = Math.max(...nodes.map(node => node.y + 180),...routePoints.map(point => point.y + 24))
   let width = maxX - minX
   let height = maxY - minY
 

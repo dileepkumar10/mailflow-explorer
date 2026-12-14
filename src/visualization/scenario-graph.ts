@@ -1,8 +1,9 @@
 import { createEquipmentStep, type EquipmentKind, type FlowStep, type Scenario } from '../workspaceData'
 import { createMailFlowEvents } from './mailflow-events'
 import type { SimulationEvent } from './simulation-types'
+import { createFreeBusyGraph } from './freebusy-simulation'
 
-export type ScenarioNodeRole = 'client' | 'transport' | 'network' | 'dns' | 'resource' | 'recipient'
+export type ScenarioNodeRole = 'client' | 'transport' | 'network' | 'dns' | 'resource' | 'recipient' | 'service'
 export type InfrastructureOwner = 'customer' | 'microsoft' | 'third-party' | 'external' | 'logical'
 
 export type ScenarioGraphNode = {
@@ -17,7 +18,7 @@ export type ScenarioGraphEdge = {
   id:string
   sourceId:string
   targetId:string
-  protocol:'DNS' | 'SMTP' | 'IP' | 'Internal'
+  protocol:'DNS' | 'SMTP' | 'IP' | 'Internal' | 'HTTPS'
   type:'route' | 'dns'
   bidirectional:boolean
 }
@@ -36,6 +37,7 @@ export type ScenarioGraphDefinition = {
   dnsRequesterId:string | null
   dnsTargetId:string | null
   initialNodeId:string
+  branches?:{ nodeId:string; anchorId:string }[]
 }
 
 export type ScenarioGraph = ScenarioGraphDefinition & { events:SimulationEvent[] }
@@ -75,10 +77,13 @@ function edgeProtocol(source:ScenarioGraphNode,target:ScenarioGraphNode):Scenari
 }
 
 function stepNode(step:FlowStep,index:number):ScenarioGraphNode {
-  return { id:step.id,step,flowStepIndex:index,role:roleFor(step.kind),owner:ownerFor(step.kind) }
+  const owner = step.kind === 'mailbox' && step.zone === 'On-Premises Data Center'
+    ? 'customer' : ownerFor(step.kind)
+  return { id:step.id,step,flowStepIndex:index,role:roleFor(step.kind),owner }
 }
 
 export function createScenarioGraph(scenario:Scenario):ScenarioGraph {
+  if (scenario.freeBusy) return createFreeBusyGraph(scenario)
   const steps = scenario.steps
   const dnsStepIndex = steps.findIndex(step => step.kind === 'dns')
   const requiresDns = dnsStepIndex >= 0 || steps.some(step => step.kind === 'mailServer')
@@ -125,9 +130,7 @@ export function createScenarioGraph(scenario:Scenario):ScenarioGraph {
       dnsNodeIds.push(addDnsNode('tldDns').id)
       dnsNodeIds.push(addDnsNode('authoritativeDns').id)
     }
-    const requesterIndex = isInbound
-      ? steps.findIndex(step => step.kind === 'computer')
-      : anchorIndex
+    const requesterIndex = anchorIndex
     dnsRequesterId = requesterIndex >= 0 ? steps[requesterIndex].id : null
     dnsAnchorId = dnsRequesterId
   }
@@ -139,7 +142,7 @@ export function createScenarioGraph(scenario:Scenario):ScenarioGraph {
   })
   const dnsAnchorRouteIndex = mailRouteIds.indexOf(dnsAnchorId ?? '')
   const dnsTargetId = isInbound
-    ? mailRouteIds.find(id => nodes.find(node => node.id === id)?.step.kind === 'mailServer') ?? null
+    ? mailRouteIds[dnsAnchorRouteIndex + 1] ?? null
     : dnsAnchorRouteIndex >= 0
       ? mailRouteIds.slice(dnsAnchorRouteIndex + 1).find(id =>
         nodes.find(node => node.id === id)?.step.kind === 'mailServer')
@@ -168,7 +171,21 @@ export function createScenarioGraph(scenario:Scenario):ScenarioGraph {
   }
 
   for (let index = 0; index < routeNodeIds.length - 1; index += 1) {
+    const source = nodes.find(node => node.id === routeNodeIds[index])
+    const firstTransportIndex = mailStepIndexes[0] ?? -1
+    if (source?.role === 'resource' && source.flowStepIndex > firstTransportIndex
+      && nodes.find(node => node.id === routeNodeIds[index + 1])?.role === 'transport') continue
     addEdge(routeNodeIds[index],routeNodeIds[index + 1],'route')
+  }
+  for (let index = 0; index < mailRouteIds.length - 1; index += 1) {
+    const sourceId = mailRouteIds[index]
+    const targetId = mailRouteIds[index + 1]
+    const path = routeNodeIds.slice(routeNodeIds.indexOf(sourceId),routeNodeIds.indexOf(targetId) + 1)
+      .filter(id => id === sourceId || id === targetId
+        || nodes.find(node => node.id === id)?.role === 'network')
+    for (let hop = 0; hop < path.length - 1; hop += 1) {
+      addEdge(path[hop],path[hop + 1],'route')
+    }
   }
   if (dnsAnchorId) {
     const resolverId = dnsNodeIds[0]
@@ -178,10 +195,8 @@ export function createScenarioGraph(scenario:Scenario):ScenarioGraph {
     }
   }
 
-  const mailbox = steps.find(step => step.kind === 'mailbox')
-  const dnsDomain = mailbox?.hostname.includes('@')
-    ? mailbox.hostname.slice(mailbox.hostname.lastIndexOf('@') + 1)
-    : 'example.com'
+  const routingAddress = scenario.forwardTo ?? scenario.recipientAddress
+  const dnsDomain = routingAddress.slice(routingAddress.lastIndexOf('@') + 1)
   const definition:ScenarioGraphDefinition = {
     scenarioId:scenario.id,
     scenario,

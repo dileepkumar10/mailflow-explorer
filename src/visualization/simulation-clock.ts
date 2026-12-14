@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { SimulationEvent } from './simulation-types'
+import { getHopProgress } from './connection-router'
 
-export type SimulationStatus = 'ready' | 'playing' | 'paused' | 'completed'
+export type SimulationStatus = 'ready' | 'playing' | 'paused' | 'completed' | 'failed'
 export type InfrastructureVisibility = 'undiscovered' | 'appearing' | 'visible' | 'active' | 'completed' | 'failed'
 export type ConnectionVisibility = 'hidden' | 'appearing' | 'active' | 'completed' | 'failed'
 
@@ -54,8 +55,7 @@ export function useSimulationClock(
       if (event.status === 'failure') failedEdges.add(edgeId)
     }
     if (event.status === 'failure') {
-      failedNodes.add(event.sourceId)
-      failedNodes.add(event.destinationId)
+      for (const id of event.failedNodeIds) failedNodes.add(id)
     }
   }
 
@@ -68,8 +68,7 @@ export function useSimulationClock(
     for (const nodeId of activeEvent.pathNodeIds) discovered.add(nodeId)
     for (const edgeId of activeEvent.edgeIds) visibleEdges.add(edgeId)
     if (activeEvent.status === 'failure') {
-      failedNodes.add(activeEvent.sourceId)
-      failedNodes.add(activeEvent.destinationId)
+      for (const id of activeEvent.failedNodeIds) failedNodes.add(id)
       for (const edgeId of activeEvent.edgeIds) failedEdges.add(edgeId)
     }
   }
@@ -77,9 +76,7 @@ export function useSimulationClock(
   const activeNodeId = eventIsInProgress && activeEvent
     ? run.animationProgress < .85 ? activeEvent.sourceId : activeEvent.destinationId
     : undefined
-  const currentEdgeIndex = activeEvent?.edgeIds.length
-    ? Math.min(activeEvent.edgeIds.length - 1,Math.floor(run.animationProgress * activeEvent.edgeIds.length))
-    : -1
+  const { index:currentEdgeIndex } = getHopProgress(run.animationProgress,activeEvent?.edgeIds.length ?? 0)
   const activeEdgeId = eventIsInProgress && activeEvent && currentEdgeIndex >= 0
     ? activeEvent.edgeIds[currentEdgeIndex]
     : undefined
@@ -140,16 +137,22 @@ export function useSimulationClock(
         const completedEventIndexes = current.completedEventIndexes.includes(current.currentEventIndex)
           ? current.completedEventIndexes
           : [...current.completedEventIndexes,current.currentEventIndex]
-        if (current.singleStep) {
+        if (activeEvent.status === 'failure') {
           return {
             ...current,animationProgress:1,completedEventIndexes,
-            simulationStatus:'ready',eventStarted:false,singleStep:false,
+            simulationStatus:'failed',eventStarted:false,singleStep:false,
           }
         }
         if (current.currentEventIndex >= events.length - 1) {
           return {
             ...current,animationProgress:1,completedEventIndexes,
-            simulationStatus:'completed',eventStarted:false,
+            simulationStatus:'completed',eventStarted:false,singleStep:false,
+          }
+        }
+        if (current.singleStep) {
+          return {
+            ...current,animationProgress:1,completedEventIndexes,
+            simulationStatus:'paused',eventStarted:false,singleStep:false,
           }
         }
         return {
@@ -184,7 +187,7 @@ export function useSimulationClock(
     }
     update(current => {
       if (events.length === 0) return current
-      if (current.simulationStatus === 'completed') return {
+      if (current.simulationStatus === 'completed' || current.simulationStatus === 'failed') return {
         ...initialState(scenarioKey),simulationStatus:'playing',eventStarted:true,
       }
       const nextIndex = current.completedEventIndexes.includes(current.currentEventIndex)
@@ -213,29 +216,12 @@ export function useSimulationClock(
   },[events.length,update])
 
   const nextEvent = useCallback(() => {
-    update(current => {
-      if (events.length === 0) return current
-      const nextIndex = Math.min(current.currentEventIndex + 1,events.length - 1)
-      return {
-        ...current,currentEventIndex:nextIndex,animationProgress:0,
-        completedEventIndexes:Array.from({ length:nextIndex },(_,eventIndex) => eventIndex),
-        simulationStatus:'ready',eventStarted:false,singleStep:false,
-      }
-    })
-  },[events.length,update])
+    if (events.length > 0) seek(currentEventIndex + 1)
+  },[currentEventIndex,events.length,seek])
 
   const stepBackward = useCallback(() => {
-    update(current => {
-      const previousIndex = Math.max(current.currentEventIndex - 1,0)
-      return {
-        ...current,currentEventIndex:previousIndex,
-        completedEventIndexes:Array.from({ length:previousIndex + 1 },(_,eventIndex) => eventIndex),
-        animationProgress:1,
-        simulationStatus:'ready',
-        eventStarted:false,singleStep:false,
-      }
-    })
-  },[update])
+    if (events.length > 0) seek(currentEventIndex - 1)
+  },[currentEventIndex,events.length,seek])
 
   const reset = useCallback(() => {
     update(() => initialState(scenarioKey))

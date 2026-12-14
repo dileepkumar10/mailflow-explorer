@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity, ArrowLeft, ArrowRight, Check, ChevronDown, ChevronRight,
   Expand, Globe2, Mail, Moon, Play, RotateCcw, Search, Server,
@@ -15,9 +15,14 @@ import { NetworkCanvas } from './visualization/network-canvas'
 import { SequenceDiagram } from './visualization/sequence-diagram'
 import { createScenarioGraph } from './visualization/scenario-graph'
 import { useSimulationClock } from './visualization/simulation-clock'
+import { FlowActivity } from './visualization/flow-activity'
+import { PROTOCOL_OSI_LAYERS } from './visualization/simulation-types'
+import { OsiLayerIndicator } from './visualization/osi-layer-indicator'
 
 const flowAddress = (step:FlowStep) =>
-  step.publicIp === 'Managed service; not shown' || step.publicIp === 'Not applicable'
+  step.availabilityRole && step.zone.startsWith('Microsoft Cloud - ')
+    ? `${step.hostname} (${step.zone.slice('Microsoft Cloud - '.length)})`
+    : step.publicIp === 'Managed service; not shown' || step.publicIp === 'Not applicable'
     ? step.hostname
     : step.publicIp
 
@@ -30,6 +35,7 @@ function App() {
   const [overrides, setOverrides] = useState<Record<string, Partial<FlowStep>>>({})
   const [fullscreenError, setFullscreenError] = useState('')
   const canvasRef = useRef<HTMLDivElement>(null)
+  const packetTableRef = useRef<HTMLDivElement>(null)
   const [selectedNodeId,setSelectedNodeId] = useState<string | null>(null)
   const muiTheme = useMemo(() => createTheme({
     palette: {
@@ -52,30 +58,31 @@ function App() {
         styleOverrides: { root: { minWidth: 0, textTransform: 'none', borderRadius: 4 } },
       },
       MuiIconButton: { styleOverrides: { root: { padding: 0, color: 'inherit' } } },
-      MuiMenuItem: { styleOverrides: { root: { fontSize: 11 } } },
+      MuiMenuItem: { styleOverrides: { root: { fontSize: 13 } } },
       MuiTableCell: { styleOverrides: { root: { borderColor: theme === 'dark' ? '#202c3d' : '#d8e0ea' } } },
     },
   }), [theme])
   const scenario = getScenario(scenarioId)
   const steps = useMemo(() => scenario.steps.map(step => ({ ...step, ...overrides[step.id] })), [scenarioId,overrides])
   const graph = useMemo(() => createScenarioGraph({ ...scenario,steps }),[scenario,steps])
+  const simulationKey = useMemo(() => JSON.stringify([scenarioId,steps]),[scenarioId,steps])
   const simulation = useSimulationClock(
     graph.events,
     graph.initialNodeId,
-    scenarioId,
+    simulationKey,
     graph.nodes.map(node => node.id),
     graph.edges.map(edge => edge.id),
   )
   const { events, currentEventIndex:activeStep, isPlaying:running, speed } = simulation
   const activeEvent = events[activeStep]
+  const activeLayer = activeEvent ? PROTOCOL_OSI_LAYERS[activeEvent.protocol] : undefined
   const activeEventComplete = simulation.completedEventIndexes.includes(activeStep)
   const revealedNodeId = activeEventComplete ? activeEvent?.revealsNodeIds[0] : undefined
   const currentNode = graph.nodes.find(node => node.id === selectedNodeId)
     ?? graph.nodes.find(node => node.id === simulation.activeNodeId)
     ?? (revealedNodeId ? graph.nodes.find(node => node.id === revealedNodeId) : undefined)
-    ?? (activeEventComplete
-      ? graph.nodes.find(node => node.id === activeEvent?.destinationId)
-      : undefined)
+    ?? graph.nodes.find(node => node.id === activeEvent?.destinationId
+      && (simulation.eventStarted || activeEventComplete))
     ?? graph.nodes.find(node => node.id === graph.initialNodeId)
     ?? graph.nodes[0]
   const current = currentNode.step
@@ -90,14 +97,27 @@ function App() {
       : []
   }))
   const isScenarioStep = steps.some(step => step.id === current.id)
-  const next = !activeEventComplete && activeEvent
+  const terminal = simulation.simulationStatus === 'completed' || simulation.simulationStatus === 'failed'
+  const next = terminal ? undefined : !activeEventComplete && activeEvent
     ? activeEvent.destination.step
-    : steps[activeFlowStep + 1]
-  const previous = steps[activeFlowStep - 1]
+    : scenario.freeBusy ? events[activeStep + 1]?.destination.step : steps[activeFlowStep + 1]
+  const previous = scenario.freeBusy ? activeEvent?.source.step : steps[activeFlowStep - 1]
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
   }, [theme])
+
+  useEffect(() => {
+    const container = packetTableRef.current
+    const row = container?.querySelector('[aria-current="step"]')
+    if (!container || !row) return
+    const bounds = container.getBoundingClientRect()
+    const rowBounds = row.getBoundingClientRect()
+    const headerHeight = container.querySelector('thead')?.getBoundingClientRect().height ?? 0
+    if (rowBounds.top < bounds.top + headerHeight || rowBounds.bottom > bounds.bottom) {
+      container.scrollTop += rowBounds.top - bounds.top - headerHeight - 8
+    }
+  },[activeStep,scenarioId])
 
   const changeScenario = (id: string) => {
     setSelectedNodeId(null)
@@ -105,10 +125,10 @@ function App() {
     simulation.reset()
   }
 
-  const selectEvent = (index:number) => {
+  const selectEvent = useCallback((index:number) => {
     setSelectedNodeId(null)
     simulation.seek(index)
-  }
+  },[simulation.seek])
 
   const selectStep = (index:number) => {
     const nodeId = steps[index]?.id
@@ -122,11 +142,6 @@ function App() {
 
   const selectNode = (nodeId:string) => {
     setSelectedNodeId(nodeId)
-    const eventIndex = events.findIndex(event => event.destinationId === nodeId)
-    const relatedEventIndex = eventIndex >= 0
-      ? eventIndex
-      : events.findIndex(event => event.sourceId === nodeId || event.pathNodeIds.includes(nodeId))
-    if (relatedEventIndex >= 0) simulation.seek(relatedEventIndex)
   }
 
   const stepForward = () => {
@@ -178,6 +193,35 @@ function App() {
     }
   }
 
+  const packetTable = useMemo(() => (
+    <Table className="packet-table" size="small" stickyHeader aria-label="Packet flow events">
+      <TableHead><TableRow><TableCell>NO.</TableCell><TableCell>TIME</TableCell><TableCell>SOURCE IP / HOST</TableCell><TableCell>DESTINATION IP / HOST</TableCell><TableCell>PROTOCOL</TableCell><TableCell>DIRECTION</TableCell><TableCell>EVENT DESCRIPTION</TableCell><TableCell>SIZE</TableCell><TableCell>STATUS</TableCell></TableRow></TableHead>
+      <TableBody>{events.map(event => {
+        const complete = simulation.completedEventIndexes.includes(event.index)
+        const active = event.index === activeStep
+        const status = complete ? event.status : active && simulation.eventStarted ? running ? 'in progress' : 'paused' : 'pending'
+        return (
+          <TableRow key={event.id} className={`${active ? 'active' : ''} ${complete ? 'complete' : ''}`}
+            hover tabIndex={0} aria-current={active ? 'step' : undefined}
+            onClick={() => selectEvent(event.index)}
+            onKeyDown={keyboardEvent => {
+              if (keyboardEvent.key === 'Enter' || keyboardEvent.key === ' ') {
+                keyboardEvent.preventDefault()
+                selectEvent(event.index)
+              }
+            }}>
+            <TableCell><span className="packet-index">{String(event.index + 1).padStart(2,'0')}</span></TableCell>
+            <TableCell className="mono">{event.time}</TableCell><TableCell className="mono">{flowAddress(event.source.step)}</TableCell><TableCell className="mono">{flowAddress(event.destination.step)}</TableCell>
+            <TableCell><span className={`protocol-chip ${event.protocol.toLowerCase()}`}>{event.protocol}</span></TableCell>
+            <TableCell><span className={`event-direction ${event.direction}`}>{event.sourceId === event.destinationId ? 'LOCAL' : event.direction.toUpperCase()}</span></TableCell>
+            <TableCell>{event.info}</TableCell>
+            <TableCell className="mono">{event.size}</TableCell><TableCell><span className={`trace-status ${complete ? event.status : 'pending'}`}>{status}</span></TableCell>
+          </TableRow>
+        )
+      })}</TableBody>
+    </Table>
+  ),[events,activeStep,simulation.completedEventIndexes,simulation.eventStarted,running,selectEvent])
+
   return (
     <ThemeProvider theme={muiTheme}>
     <CssBaseline/>
@@ -186,9 +230,13 @@ function App() {
         <div className="workspace-brand"><span className="brand-symbol"><Mail size={18}/></span><strong>MAILFLOW <b>EXPLORER</b></strong></div>
         <nav className="workspace-nav" aria-label="Workspace navigation">
           <Button color="inherit" disableRipple className="selected">Explorer</Button>
-          <Button color="inherit" disableRipple onClick={() => setView('sequence')}>SMTP sequence</Button>
+          <Button color="inherit" disableRipple onClick={() => setView('sequence')}>Protocol sequence</Button>
           <Button color="inherit" disableRipple onClick={() => changeScenario('hybrid-exo-onprem')}>Hybrid</Button>
           <Button color="inherit" disableRipple onClick={() => changeScenario('eop-inspection')}>Security</Button>
+          <Button color="inherit" disableRipple onClick={() => {
+            setSelectedCategory('Free/Busy')
+            changeScenario('freebusy-internal')
+          }}>Free/Busy</Button>
         </nav>
         <div className="workspace-actions">
           <div className="infra-search"><Search size={14}/><TextField variant="standard" fullWidth placeholder="Search scenarios or hosts" value={query} slotProps={{ htmlInput: { 'aria-label': 'Search scenarios' }, input: { disableUnderline: true } }} onChange={event => setQuery(event.target.value)}/></div>
@@ -199,7 +247,7 @@ function App() {
 
       <aside className="scenario-explorer">
         <div className="scenario-heading">
-          <div className="section-kicker">MAIL FLOW LIBRARY</div>
+          <div className="section-kicker">EMAIL ARCHITECTURE LIBRARY</div>
           <h1>Email infrastructure</h1>
           <p>Choose a route to explore its infrastructure.</p>
         </div>
@@ -244,30 +292,32 @@ function App() {
 
       <main className="topology-panel">
         <div className="topology-toolbar">
-          <div className="scenario-title"><span className="section-kicker">{scenario.category.toUpperCase()} SCENARIO</span><h2>{scenario.name}</h2></div>
-          {view === 'network' && simulation.eventStarted && !activeEventComplete && activeEvent && (
-            <div
-              key={activeEvent.id}
-              className={`network-event-label protocol-${activeEvent.protocol.toLowerCase()}`}
-              role="status"
-              aria-live="polite"
-              title={`${activeEvent.protocol} ${activeEvent.direction}: ${activeEvent.command}`}
-            >
-              <span>{activeEvent.protocol} · {activeEvent.direction.toUpperCase()}</span>
-              <strong>{activeEvent.command}</strong>
-            </div>
-          )}
+          <div className="scenario-summary">
+            <div className="scenario-title"><span className="section-kicker">{scenario.category.toUpperCase()} SCENARIO</span><h2>{scenario.name}</h2></div>
+            <p className="scenario-description">{scenario.description}</p>
+          </div>
+          {activeEvent && <OsiLayerIndicator protocol={activeEvent.protocol}/>}
         </div>
-        <p className="scenario-description">{scenario.description}</p>
         <div className="zone-key">
           {[...new Set(steps.map(step => step.zone))].map(zone => <span key={zone}><i/>{zone}</span>)}
         </div>
-        <div className="topology-canvas" ref={canvasRef}>
+        <div className={`topology-canvas view-${view}`} ref={canvasRef}>
+          <div className="canvas-heading">
           <div className="canvas-view-switch" role="tablist" aria-label="Topology view">
             <Button color="inherit" disableRipple role="tab" aria-selected={view === 'network'} className={view === 'network' ? 'active' : ''} onClick={() => setView('network')}><Globe2 size={12}/> NETWORK</Button>
             <Button color="inherit" disableRipple role="tab" aria-selected={view === 'sequence'} className={view === 'sequence' ? 'active' : ''} onClick={() => setView('sequence')}><Activity size={12}/> SEQUENCE</Button>
           </div>
           <div className="canvas-watermark"><span>ILLUSTRATIVE SIMULATION</span><span>NO LIVE TENANT DATA</span></div>
+          <div className="canvas-playback" aria-label="Fullscreen playback">
+            <Button color="inherit" disableRipple aria-label={running ? 'Pause fullscreen simulation' : 'Play fullscreen simulation'} onClick={togglePlayback}>{running ? <Pause size={15}/> : <Play size={15}/>}</Button>
+            <Button color="inherit" disableRipple aria-label="Step fullscreen simulation" disabled={activeStep === events.length - 1 && activeEventComplete} onClick={stepForward}><ArrowRight size={15}/>STEP</Button>
+            <Button color="inherit" disableRipple aria-label="Reset fullscreen simulation" onClick={resetSimulation}><RotateCcw size={15}/></Button>
+            <Button color="inherit" disableRipple aria-label="Exit fullscreen" onClick={toggleFullscreen}><Expand size={15}/></Button>
+          </div>
+          </div>
+          {activeEvent && <FlowActivity event={activeEvent} total={events.length}
+            progress={simulation.animationProgress} status={simulation.simulationStatus}
+            started={simulation.eventStarted} completed={activeEventComplete}/>}
           {view === 'network'
             ? <NetworkCanvas
                 graph={graph}
@@ -307,6 +357,16 @@ function App() {
           <div><h3>{current.name}</h3><span>{current.zone} · {current.subtitle}</span></div>
         </div>
         <p className="step-description">{current.description}</p>
+        {scenario.freeBusy && <div className="detail-section architecture-notes">
+          <div className="detail-section-title"><Activity size={13}/> FREE/BUSY ARCHITECTURE</div>
+          <div className="detail-pair"><div><span>Requester</span><b>{scenario.senderAddress}</b></div></div>
+          <div className="detail-pair"><div><span>Attendee</span><b>{scenario.recipientAddress}</b></div></div>
+          <div className="detail-pair"><div><span>Maximum sharing level</span><b>{scenario.freeBusy.accessLevel}</b></div></div>
+          <p>Calendar lookup only: no SMTP mail, invitation, or message delivery. All availability values are illustrative.</p>
+          <ul>{scenario.freeBusy.prerequisites.map(note => <li key={note}>{note}</li>)}</ul>
+          <span>Microsoft documentation</span>
+          {scenario.freeBusy.sources.map(source => <a key={source.url} href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a>)}
+        </div>}
         <div className="detail-section">
           <div className="detail-section-title"><Server size={13}/> INFRASTRUCTURE</div>
           <label className="detail-input">HOSTNAME / FQDN<TextField size="small" fullWidth value={current.hostname} disabled={!isScenarioStep} slotProps={{ htmlInput: { 'aria-label': 'Hostname / FQDN' } }} onChange={event => updateCurrent('hostname',event.target.value)}/></label>
@@ -320,7 +380,11 @@ function App() {
           <div className="detail-pair"><div><span>Certificate</span><b>{current.certificate}</b></div></div>
         </div>
         <div className="detail-section action-detail">
-          <div className="detail-section-title"><Terminal size={13}/> MESSAGE PROCESSING</div>
+          <div className="detail-section-title"><Terminal size={13}/> {scenario.freeBusy ? 'AVAILABILITY PROCESSING' : 'MESSAGE PROCESSING'}</div>
+          {activeEvent && activeLayer && <div className="detail-pair" title={activeLayer.description}>
+            <div><span>OSI layer</span><b>{activeLayer.name}</b></div>
+            <div><span>Active protocol</span><b>{activeEvent.protocol} / L{activeLayer.number}</b></div>
+          </div>}
           <div><span>Processing action</span><p>{current.action}</p></div>
           <div><span>Active {activeEvent?.protocol ?? current.protocol} {activeEvent?.direction ?? 'event'}</span><code>{activeEvent?.command ?? current.response}</code></div>
           <div><span>Communication</span><p>{activeEvent?.source.step.name ?? current.name} → {activeEvent?.destination.step.name ?? current.name}</p></div>
@@ -331,7 +395,7 @@ function App() {
 
       <section className="packet-flow">
         <div className="packet-heading">
-          <div><span className="section-kicker">SYNCHRONIZED SIMULATION TRACE</span><h2>Packet flow</h2></div>
+          <div><span className="section-kicker">SYNCHRONIZED SIMULATION TRACE</span><h2>{scenario.freeBusy ? 'Availability flow' : 'Packet flow'}</h2></div>
           <div className="simulation-controls">
             <div className="current-hop"><span className="hop-pulse"/><span>{(simulation.simulationTimestamp / 1000).toFixed(3)}s · EVENT {activeStep + 1}/{events.length} · {simulation.simulationStatus.toUpperCase()}</span></div>
             <div className="playback-buttons">
@@ -345,27 +409,8 @@ function App() {
           </div>
           <span className="trace-note"><span/> Illustrative events · not measured production telemetry</span>
         </div>
-        <div className="packet-table-wrap">
-          <Table className="packet-table" size="small" stickyHeader aria-label="Packet flow events">
-            <TableHead><TableRow><TableCell>NO.</TableCell><TableCell>TIME</TableCell><TableCell>SOURCE IP / HOST</TableCell><TableCell>DESTINATION IP / HOST</TableCell><TableCell>PROTOCOL</TableCell><TableCell>EVENT DESCRIPTION</TableCell><TableCell>SIZE</TableCell><TableCell>STATUS</TableCell></TableRow></TableHead>
-            <TableBody>{events.map(event => (
-              <TableRow key={event.id}
-                className={`${event.index === activeStep ? 'active' : ''} ${simulation.completedEventIndexes.includes(event.index) ? 'complete' : ''}`}
-                hover tabIndex={0} aria-current={event.index === activeStep ? 'step' : undefined}
-                onClick={() => selectEvent(event.index)}
-                onKeyDown={keyboardEvent => {
-                  if (keyboardEvent.key === 'Enter' || keyboardEvent.key === ' ') {
-                    keyboardEvent.preventDefault()
-                    selectEvent(event.index)
-                  }
-                }}>
-                <TableCell><span className="packet-index">{String(event.index + 1).padStart(2,'0')}</span></TableCell>
-                <TableCell className="mono">{event.time}</TableCell><TableCell className="mono">{flowAddress(event.source.step)}</TableCell><TableCell className="mono">{flowAddress(event.destination.step)}</TableCell>
-                <TableCell><span className={`protocol-chip ${event.protocol.toLowerCase()}`}>{event.protocol}</span></TableCell><TableCell>{event.info}</TableCell>
-                <TableCell className="mono">{event.size}</TableCell><TableCell><span className={`trace-status ${event.status}`}>{event.status}</span></TableCell>
-              </TableRow>
-            ))}</TableBody>
-          </Table>
+        <div className="packet-table-wrap" ref={packetTableRef}>
+          {packetTable}
         </div>
       </section>
     </div>

@@ -6,6 +6,7 @@ export type EquipmentKind =
   | 'edgeTransport' | 'outlookDesktop'
 
 export type FlowStep = {
+  availabilityRole?: AvailabilityRole
   id: string
   kind: EquipmentKind
   name: string
@@ -27,17 +28,36 @@ export type FlowStep = {
 export type Scenario = {
   id: string
   name: string
-  category: 'Inbound' | 'Outbound' | 'Internal' | 'Hybrid' | 'Security'
+  category: 'Inbound' | 'Outbound' | 'Internal' | 'Hybrid' | 'Security' | 'Free/Busy'
   description: string
   steps: FlowStep[]
+  senderAddress: string
+  recipientAddress: string
+  groupMember?: string
+  forwardTo?: string
+  authentication?: {
+    fromAddress: string
+    spfAuthorizedIps: string[]
+    dkimDomain: string
+    dkimValid: boolean
+    dmarcPolicy: 'none' | 'quarantine' | 'reject'
+  }
   dnsMode?: 'cached' | 'uncached' | 'none'
+  freeBusy?: {
+    mode: FreeBusyMode
+    accessLevel: 'AvailabilityOnly' | 'LimitedDetails' | 'None'
+    sharingEnabled: boolean
+    calendarVisible: boolean
+    prerequisites: string[]
+    sources: { title:string; url:string }[]
+  }
 }
 
 const equipment: Record<EquipmentKind, Omit<FlowStep, 'id'>> = {
   computer: {
     kind:'computer',name:'Sender workstation',subtitle:'Mail client',hostname:'client.example.net',
     publicIp:'203.0.113.20',privateIp:'10.0.0.20',protocol:'SMTP submission',port:'587',
-    tls:'STARTTLS required',certificate:'Example client certificate',zone:'External Internet',
+    tls:'STARTTLS required',certificate:'Submission server certificate validated by client',zone:'External Internet',
     description:'A user or application submits a message to its configured outbound mail service.',
     action:'Compose message and submit over an authenticated mail connection.',response:'235 2.7.0 Authentication successful',
     status:'success',
@@ -46,7 +66,7 @@ const equipment: Record<EquipmentKind, Omit<FlowStep, 'id'>> = {
     kind:'laptop',name:'Outlook client',subtitle:'User device',hostname:'outlook-client.example.net',
     publicIp:'203.0.113.21',privateIp:'10.0.0.21',protocol:'HTTPS / MAPI',port:'443',
     tls:'TLS 1.2+',certificate:'Service-managed',zone:'Recipient',
-    description:'Outlook or Outlook on the web submits a message to Exchange Online.',
+    description:'Outlook or Outlook on the web submits a message to its configured mailbox service over HTTPS.',
     action:'Submit message to the mailbox transport pipeline.',response:'Submission accepted (illustrative)',
     status:'success',
   },
@@ -54,7 +74,7 @@ const equipment: Record<EquipmentKind, Omit<FlowStep, 'id'>> = {
     kind:'outlookDesktop',name:'Outlook desktop client',subtitle:'User device',hostname:'outlook-client.example.net',
     publicIp:'203.0.113.21',privateIp:'10.0.0.21',protocol:'HTTPS / MAPI',port:'443',
     tls:'TLS 1.2+',certificate:'Service-managed',zone:'Recipient',
-    description:'An illustrative Outlook desktop client submits mail to Exchange Online.',
+    description:'An illustrative Outlook desktop client submits mail to its configured mailbox service over HTTPS.',
     action:'Submit message to the mailbox transport pipeline.',response:'Submission accepted (illustrative)',
     status:'success',
   },
@@ -163,7 +183,7 @@ const equipment: Record<EquipmentKind, Omit<FlowStep, 'id'>> = {
     status:'success',
   },
   exchangeServer: {
-    kind:'exchangeServer',name:'Exchange on-premises',subtitle:'Customer-managed Exchange',hostname:'exch01.example.local',
+    kind:'exchangeServer',name:'Exchange on-premises',subtitle:'Customer-managed Exchange',hostname:'mail.example.com',
     publicIp:'192.0.2.60',privateIp:'10.0.1.15',protocol:'SMTP / TLS',port:'25',
     tls:'TLS required by connector policy',certificate:'mail.example.com (example)',zone:'On-Premises Data Center',
     description:'Customer-managed Exchange transport receives or relays the message.',
@@ -203,7 +223,7 @@ const equipment: Record<EquipmentKind, Omit<FlowStep, 'id'>> = {
     status:'success',
   },
   eop: {
-    kind:'eop',name:'Exchange Online Protection',subtitle:'Microsoft-managed security service',hostname:'EOP service',
+    kind:'eop',name:'Exchange Online Protection',subtitle:'Illustrative Microsoft-managed ingress',hostname:'example-com.mail.protection.outlook.com',
     publicIp:'Managed service; not shown',privateIp:'Not applicable',protocol:'SMTP / service internal',port:'25',
     tls:'Microsoft-managed',certificate:'Microsoft-managed',zone:'Microsoft Cloud',
     description:'EOP provides mail hygiene and policy evaluation as a Microsoft-managed service.',
@@ -234,6 +254,10 @@ type ScenarioDefinition = {
   name: string
   description: string
   path: EquipmentKind[]
+  recipientAddress?: string
+  groupMember?: string
+  forwardTo?: string
+  authentication?: Scenario['authentication']
   dnsMode?: Scenario['dnsMode']
 }
 
@@ -248,9 +272,9 @@ const definitions: ScenarioDefinition[] = [
   { id:'outbound-onprem',category:'Outbound',name:'On-Premises to Internet',description:'Customer-managed Exchange relays mail to an internet destination.',path:['laptop','exchangeServer','firewall','router','dns','internetCloud','mailServer','recipient'] },
   { id:'outbound-hybrid',category:'Outbound',name:'Hybrid to Internet',description:'Hybrid transport routes outbound mail through Exchange Online Protection.',path:['laptop','exchangeServer','exchangeOnline','eop','dns','internetCloud','mailServer','recipient'] },
   { id:'internal-exo',category:'Internal',name:'Exchange Online to Exchange Online',description:'Internal mailbox delivery through the Exchange Online transport pipeline.',path:['laptop','mailbox','exchangeOnline','mailbox','recipient'] },
-  { id:'shared-mailbox',category:'Internal',name:'Shared Mailbox Delivery',description:'Message delivery to a shared mailbox resource.',path:['laptop','mailbox','exchangeOnline','mailbox','recipient'] },
-  { id:'distribution-group',category:'Internal',name:'Distribution Group Delivery',description:'Illustrative group expansion and delivery to a member mailbox.',path:['laptop','mailbox','exchangeOnline','mailbox','recipient'] },
-  { id:'forwarding',category:'Internal',name:'Mailbox Forwarding',description:'Transport and mailbox forwarding to a configured destination.',path:['laptop','mailbox','exchangeOnline','mailbox','dns','mailServer','recipient'] },
+  { id:'shared-mailbox',category:'Internal',name:'Shared Mailbox Delivery',description:'Resolve a shared mailbox and deliver its message for authorized client access.',path:['laptop','mailbox','exchangeOnline','mailbox','recipient'],recipientAddress:'shared@example.com' },
+  { id:'distribution-group',category:'Internal',name:'Distribution Group Delivery',description:'Expand a distribution group to one illustrative member and deliver to that member mailbox.',path:['laptop','mailbox','exchangeOnline','mailbox','recipient'],recipientAddress:'team@example.com',groupMember:'member@example.com' },
+  { id:'forwarding',category:'Internal',name:'Mailbox Forwarding',description:'Deliver to the local mailbox and forward a copy to a configured external destination.',path:['laptop','mailbox','exchangeOnline','mailbox','dns','mailServer','recipient'],forwardTo:'forwarded@example.net' },
   { id:'hybrid-exo-onprem',category:'Hybrid',name:'Exchange Online to On-Premises',description:'Exchange Online connector routes mail to on-premises Exchange.',path:['laptop','mailbox','exchangeOnline','firewall','exchangeServer','mailbox','recipient'] },
   { id:'hybrid-onprem-exo',category:'Hybrid',name:'On-Premises to Exchange Online',description:'On-premises send connector routes to Exchange Online.',path:['laptop','exchangeServer','firewall','eop','exchangeOnline','mailbox','recipient'] },
   { id:'centralized-transport',category:'Hybrid',name:'Centralized Mail Transport',description:'Hybrid outbound flow routes internet-bound messages through on-premises Exchange.',path:['laptop','mailbox','exchangeOnline','exchangeServer','firewall','dns','mailServer','recipient'] },
@@ -259,22 +283,63 @@ const definitions: ScenarioDefinition[] = [
   { id:'proofpoint',category:'Security',name:'Proofpoint Filtering',description:'Illustrative gateway inspection and forwarding to EOP.',path:['computer','dns','internetCloud','mailServer','proofpointGateway','firewall','eop','exchangeOnline','mailbox'] },
   { id:'mimecast',category:'Security',name:'Mimecast Filtering',description:'Illustrative third-party gateway path; provider IPs are not asserted.',path:['computer','dns','internetCloud','mailServer','mimecastGateway','eop','exchangeOnline','mailbox'] },
   { id:'cisco-security',category:'Security',name:'Cisco Email Security',description:'Illustrative security-gateway inspection path using example endpoints.',path:['computer','dns','internetCloud','mailServer','ciscoGateway','firewall','eop','exchangeOnline','mailbox'] },
-  { id:'authentication',category:'Security',name:'SPF / DKIM / DMARC Evaluation',description:'Show authentication checks as part of the EOP inspection stage.',path:['computer','dns','internetCloud','mailServer','eop','exchangeOnline','mailbox'] },
+  { id:'authentication',category:'Security',name:'SPF / DKIM / DMARC Evaluation',description:'Evaluate illustrative SPF authorization, DKIM validity, and strict DMARC alignment at EOP.',path:['computer','dns','internetCloud','mailServer','eop','exchangeOnline','mailbox'],authentication:{ fromAddress:'sender@example.net',spfAuthorizedIps:['203.0.113.25'],dkimDomain:'example.net',dkimValid:true,dmarcPolicy:'reject' } },
 ]
 
-export const scenarioCategories: Scenario['category'][] = ['Inbound','Outbound','Internal','Hybrid','Security']
+export const scenarioCategories: Scenario['category'][] = ['Inbound','Outbound','Internal','Hybrid','Security','Free/Busy']
 
-export const scenarios: Scenario[] = definitions.map(definition => ({
-  ...definition,
-  steps: definition.path.map((kind,index) => ({
-    ...equipment[kind],
-    id:`${definition.id}-${index}`,
-    subtitle: kind === 'mailbox' && index > 1 ? 'Recipient mailbox resource' : equipment[kind].subtitle,
-  })),
-}))
+const mailScenarios: Scenario[] = definitions.map(definition => {
+  const inbound = definition.category === 'Inbound' || definition.category === 'Security'
+  const externalRecipient = definition.category === 'Outbound'
+    || definition.id === 'centralized-transport'
+  const senderAddress = inbound ? 'sender@example.net' : 'sender@example.com'
+  const recipientAddress = definition.recipientAddress
+    ?? (externalRecipient ? 'recipient@example.net' : 'recipient@example.com')
+  const firstTransport = definition.path.findIndex(kind =>
+    kind === 'exchangeOnline' || kind === 'exchangeServer' || kind === 'mailServer')
+  const steps = definition.path.map((kind,index):FlowStep => {
+    const step = { ...equipment[kind],id:`${definition.id}-${index}` }
+    if (kind === 'mailServer' && !inbound) {
+      step.name = 'Destination mail server'
+      step.hostname = 'mx.example.net'
+    }
+    if (kind === 'mailbox') {
+      const senderMailbox = index < firstTransport
+      const hostingTransport = definition.path.slice(0,index).reverse()
+        .find(candidate => candidate === 'exchangeOnline' || candidate === 'exchangeServer')
+      step.hostname = senderMailbox ? senderAddress : definition.groupMember ?? recipientAddress
+      step.name = senderMailbox ? 'Sender mailbox'
+        : definition.id === 'shared-mailbox' ? 'Shared mailbox' : 'Recipient mailbox'
+      step.subtitle = senderMailbox ? 'Sender mailbox resource' : 'Recipient mailbox resource'
+      if (hostingTransport === 'exchangeServer') {
+        step.zone = 'On-Premises Data Center'
+        step.tls = 'Customer-managed'
+        step.certificate = 'Customer-managed'
+        step.description = 'A logical mailbox resource hosted by customer-managed on-premises Exchange.'
+      }
+    }
+    if (kind === 'recipient') {
+      const onPremises = definition.path.slice(0,index).reverse()
+        .find(candidate => candidate === 'exchangeOnline' || candidate === 'exchangeServer') === 'exchangeServer'
+      step.hostname = onPremises ? 'recipient-client.example.com' : 'recipient-client.example.net'
+      step.publicIp = '203.0.113.30'
+      step.privateIp = '10.0.0.30'
+      step.certificate = 'Mail service certificate validated by client'
+      step.description = 'The recipient client initiates HTTPS access to its mail service to read the delivered message.'
+    }
+    return step
+  })
+  return { ...definition,senderAddress,recipientAddress,steps }
+})
 
 export function createEquipmentStep(kind:EquipmentKind,id:string):FlowStep {
   return { ...equipment[kind],id }
 }
 
+export const scenarios:Scenario[] = [...mailScenarios,...createFreeBusyScenarios(createEquipmentStep)]
+
 export const getScenario = (id: string) => scenarios.find(scenario => scenario.id === id) ?? scenarios[0]
+import { createFreeBusyScenarios } from './freebusy-data'
+
+export type FreeBusyMode = 'internal' | 'hybrid-to-online' | 'hybrid-to-onprem' | 'cross-organization'
+export type AvailabilityRole = 'client' | 'source' | 'identity' | 'discovery' | 'perimeter' | 'api' | 'target' | 'calendar'

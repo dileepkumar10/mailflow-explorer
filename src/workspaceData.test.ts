@@ -3,8 +3,8 @@ import { getScenario, scenarioCategories, scenarios } from './workspaceData'
 
 describe('MailFlow workspace scenarios', () => {
   it('covers the requested scenario categories and route types', () => {
-    expect(scenarioCategories).toEqual(['Inbound', 'Outbound', 'Internal', 'Hybrid', 'Security'])
-    expect(scenarios).toHaveLength(22)
+    expect(scenarioCategories).toEqual(['Inbound', 'Outbound', 'Internal', 'Hybrid', 'Security', 'Free/Busy'])
+    expect(scenarios).toHaveLength(26)
     expect(scenarios.some(scenario => scenario.steps.some(step => step.kind === 'gateway'))).toBe(true)
     expect(scenarios.some(scenario => scenario.steps.some(step => step.kind === 'exchangeServer'))).toBe(true)
     expect(scenarios.some(scenario => scenario.steps.some(step => step.kind === 'internetCloud'))).toBe(true)
@@ -44,5 +44,17 @@ describe('MailFlow workspace scenarios', () => {
       .filter(ip => /^\d/.test(ip))
     expect(privateIps.length).toBeGreaterThan(0)
     expect(privateIps.every(ip => /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip))).toBe(true)
+  })
+
+  it('keeps sender and recipient mailboxes distinct and assigns on-premises ownership correctly', () => {
+    for (const id of ['inbound-onprem','inbound-hybrid','hybrid-exo-onprem','hybrid-connector']) {
+      const scenario = getScenario(id)
+      const mailbox = scenario.steps.filter(step => step.kind === 'mailbox').at(-1)
+      expect(mailbox?.zone,id).toBe('On-Premises Data Center')
+      expect(mailbox?.tls).toBe('Customer-managed')
+      expect(mailbox?.description).toContain('on-premises')
+    }
+    const internal = getScenario('internal-exo').steps.filter(step => step.kind === 'mailbox')
+    expect(internal.map(step => step.hostname)).toEqual(['sender@example.com','recipient@example.com'])
   })
 })

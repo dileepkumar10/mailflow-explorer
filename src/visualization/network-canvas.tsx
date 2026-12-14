@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Minus, Plus, Scan } from 'lucide-react'
-import { IconButton } from '@mui/material'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Focus, Minus, Plus, Scan } from 'lucide-react'
+import { Button, IconButton } from '@mui/material'
 import {
-  DEFAULT_CAMERA, fitCamera, panCamera, pointerToViewPoint, zoomCamera,
+  DEFAULT_CAMERA, fitCamera, panCamera, pointerToViewPoint, selectCameraNodes, zoomCamera,
   type CameraViewBox,
 } from './camera-controller'
 import { routeTopology } from './connection-router'
@@ -38,50 +38,84 @@ export function NetworkCanvas({
 }:Props) {
   const nodes = useMemo(() => createTopologyLayout(graph),[graph])
   const connections = useMemo(() => routeTopology(graph,nodes),[graph,nodes])
+  const [cameraMode,setCameraMode] = useState<'follow' | 'overview' | 'manual'>('follow')
+  const modeRef = useRef(cameraMode)
+  modeRef.current = cameraMode
   const discoveredKey = discoveredNodeIds.join('\u0000')
   const visibleNodes = useMemo(() => {
     const discovered = new Set(discoveredNodeIds)
     return nodes.filter(node => discovered.has(node.id))
-  },[discoveredKey,nodes])
-  const visibleNodesRef = useRef(visibleNodes)
-  visibleNodesRef.current = visibleNodes
+  },[nodes,discoveredKey])
+  const event = graph.events[activeIndex]
+  const focusKey = [...(event?.pathNodeIds ?? [])].sort().join('\u0000')
+  const focusNodes = useMemo(() =>
+    selectCameraNodes(visibleNodes,event?.pathNodeIds ?? []),[visibleNodes,focusKey])
+  const routeKey = event?.edgeIds.join('\u0000') ?? ''
+  const focusPoints = useMemo(() => {
+    const active = new Set(event?.edgeIds ?? [])
+    return connections.filter(connection => active.has(connection.id)
+      && discoveredNodeIds.includes(connection.sourceId) && discoveredNodeIds.includes(connection.targetId))
+      .flatMap(connection => connection.points)
+  },[connections,routeKey,discoveredKey])
+  const cameraNodes = cameraMode === 'overview' ? visibleNodes : focusNodes
+  const cameraPoints = cameraMode === 'overview' ? [] : focusPoints
+  const nodesRef = useRef(cameraNodes)
+  nodesRef.current = cameraNodes
+  const pointsRef = useRef(cameraPoints)
+  pointsRef.current = cameraPoints
   const svgRef = useRef<SVGSVGElement>(null)
   const drag = useRef<DragState>(null)
   const [camera,setCamera] = useState<CameraViewBox>(DEFAULT_CAMERA)
   const [isPanning,setIsPanning] = useState(false)
   const cameraRef = useRef(camera)
   const cameraAnimation = useRef(0)
-  const userAdjustedCamera = useRef(false)
+  const previousVisibleCount = useRef(visibleNodes.length)
 
-  useEffect(() => { cameraRef.current = camera },[camera])
-
-  const fit = useCallback(() => {
+  const fit = useCallback((targetNodes=nodesRef.current,targetPoints=pointsRef.current) => {
+    cancelAnimationFrame(cameraAnimation.current)
     const bounds = svgRef.current?.getBoundingClientRect()
     const aspect = bounds && bounds.height > 0
       ? bounds.width / bounds.height
       : DEFAULT_CAMERA.width / DEFAULT_CAMERA.height
-    setCamera(fitCamera(visibleNodesRef.current,aspect))
+    const next = fitCamera(targetNodes,aspect,targetPoints)
+    cameraRef.current = next
+    setCamera(next)
   },[])
 
-  useEffect(() => {
-    userAdjustedCamera.current = false
-    cameraRef.current = DEFAULT_CAMERA
-    setCamera(DEFAULT_CAMERA)
-  },[graph.scenarioId])
+  useLayoutEffect(() => {
+    setCameraMode(mode => mode === 'manual' ? 'follow' : mode)
+    fit()
+  },[graph.scenarioId,fit])
 
   useEffect(() => {
-    if (userAdjustedCamera.current || visibleNodes.length === 0) return
+    const shrinking = visibleNodes.length < previousVisibleCount.current
+    previousVisibleCount.current = visibleNodes.length
+    if (shrinking) {
+      setCameraMode(mode => mode === 'manual' ? 'follow' : mode)
+      fit()
+      return
+    }
+    if (cameraMode === 'manual' || cameraNodes.length === 0) return
+    const start = cameraRef.current
+    const fits = cameraNodes.every(node =>
+      node.x - 190 >= start.x && node.x + 190 <= start.x + start.width
+      && node.y - 250 >= start.y && node.y + 180 <= start.y + start.height)
+      && cameraPoints.every(point => point.x - 24 >= start.x && point.x + 24 <= start.x + start.width
+        && point.y - 24 >= start.y && point.y + 24 <= start.y + start.height)
+    if (fits) return
     const bounds = svgRef.current?.getBoundingClientRect()
     const aspect = bounds && bounds.height > 0
-      ? bounds.width / bounds.height
-      : DEFAULT_CAMERA.width / DEFAULT_CAMERA.height
-    const target = fitCamera(visibleNodes,aspect)
-    const start = cameraRef.current
-    cancelAnimationFrame(cameraAnimation.current)
-    let startTime:number | undefined
+      ? bounds.width / bounds.height : DEFAULT_CAMERA.width / DEFAULT_CAMERA.height
+    const target = fitCamera(cameraNodes,aspect,cameraPoints)
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      cameraRef.current = target
+      setCamera(target)
+      return
+    }
+    let startedAt:number | undefined
     const animate = (time:number) => {
-      if (startTime === undefined) startTime = time
-      const progress = Math.min(1,(time - startTime) / 260)
+      if (startedAt === undefined) startedAt = time
+      const progress = Math.min(1,(time - startedAt) / 260)
       const eased = 1 - (1 - progress) ** 3
       const next = {
         x:start.x + (target.x - start.x) * eased,
@@ -95,21 +129,23 @@ export function NetworkCanvas({
     }
     cameraAnimation.current = requestAnimationFrame(animate)
     return () => cancelAnimationFrame(cameraAnimation.current)
-  },[discoveredKey,visibleNodes])
+  },[cameraNodes,focusPoints,visibleNodes.length,cameraMode,fit])
 
   useEffect(() => {
     fit()
     const element = svgRef.current
     if (!element || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(fit)
+    const observer = new ResizeObserver(() => {
+      if (modeRef.current !== 'manual') fit()
+    })
     observer.observe(element)
     return () => observer.disconnect()
   },[fit])
 
   const handlePointerDown = (event:React.PointerEvent<SVGSVGElement>) => {
     if ((event.target as Element).closest('[data-topology-item]')) return
-    userAdjustedCamera.current = true
     cancelAnimationFrame(cameraAnimation.current)
+    setCameraMode('manual')
     drag.current = { pointerId:event.pointerId,x:event.clientX,y:event.clientY }
     event.currentTarget.setPointerCapture(event.pointerId)
     setIsPanning(true)
@@ -134,8 +170,8 @@ export function NetworkCanvas({
 
   const handleWheel = (event:React.WheelEvent<SVGSVGElement>) => {
     event.preventDefault()
-    userAdjustedCamera.current = true
     cancelAnimationFrame(cameraAnimation.current)
+    setCameraMode('manual')
     const point = pointerToViewPoint(
       event.clientX,event.clientY,event.currentTarget.getBoundingClientRect(),camera,
     )
@@ -145,8 +181,8 @@ export function NetworkCanvas({
   }
 
   const zoomAtCenter = (factor:number) => {
-    userAdjustedCamera.current = true
     cancelAnimationFrame(cameraAnimation.current)
+    setCameraMode('manual')
     const anchor = { x:camera.x + camera.width / 2,y:camera.y + camera.height / 2 }
     const next = zoomCamera(cameraRef.current,factor,anchor)
     cameraRef.current = next
@@ -154,7 +190,7 @@ export function NetworkCanvas({
   }
 
   return (
-    <div className={`network-canvas ${isPanning ? 'is-panning' : ''}`}>
+    <div className={`network-canvas ${isPanning ? 'is-panning' : ''}`} data-camera-mode={cameraMode}>
       <TopologyRenderer
         camera={camera}
         nodes={nodes}
@@ -183,7 +219,16 @@ export function NetworkCanvas({
       <div className="topology-controls" aria-label="Topology camera controls">
         <IconButton color="inherit" disableRipple aria-label="Zoom in" title="Zoom in" onClick={() => zoomAtCenter(.82)}><Plus size={15}/></IconButton>
         <IconButton color="inherit" disableRipple aria-label="Zoom out" title="Zoom out" onClick={() => zoomAtCenter(1.22)}><Minus size={15}/></IconButton>
-        <IconButton color="inherit" disableRipple aria-label="Fit topology" title="Fit topology" onClick={fit}><Scan size={14}/></IconButton>
+        <Button color="inherit" disableRipple className="camera-mode" aria-label="Follow active exchange"
+          aria-pressed={cameraMode === 'follow'} title="Follow the active exchange with larger devices"
+          onClick={() => { setCameraMode('follow'); fit(focusNodes,focusPoints) }}>
+          <Focus size={14}/> Follow flow
+        </Button>
+        <Button color="inherit" disableRipple className="camera-mode" aria-label="Fit topology"
+          aria-pressed={cameraMode === 'overview'} title="Overview: fit every discovered device"
+          onClick={() => { setCameraMode('overview'); fit(visibleNodes,[]) }}>
+          <Scan size={14}/> Overview
+        </Button>
       </div>
     </div>
   )

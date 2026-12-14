@@ -28,19 +28,10 @@ function unprojectIsometric(point:Point2D):IsoPoint {
 }
 
 function boxesOverlap(first:Point2D,second:Point2D):boolean {
-  return !(first.x + 80 <= second.x - 80
-    || second.x + 80 <= first.x - 80
-    || first.y + 76 <= second.y - 112
-    || second.y + 76 <= first.y - 112)
-}
-
-function zoneLane(zone:string):number {
-  if (zone === 'Third-Party Security') return -104
-  if (zone === 'Network Perimeter') return -52
-  if (zone === 'Microsoft Cloud') return 66
-  if (zone === 'On-Premises Data Center') return 34
-  if (zone === 'Recipient') return 112
-  return 0
+  return !(first.x + 120 <= second.x - 120
+    || second.x + 120 <= first.x - 120
+    || first.y + 90 <= second.y - 170
+    || second.y + 90 <= first.y - 170)
 }
 
 export function createTopologyLayout(graph:ScenarioGraphDefinition):TopologyNode[] {
@@ -51,11 +42,10 @@ export function createTopologyLayout(graph:ScenarioGraphDefinition):TopologyNode
   const placed:Point2D[] = []
 
   routeNodes.forEach((node,index) => {
-    const laneOffset = zoneLane(node.step.zone) + (index % 2 === 0 ? -24 : 24)
-    const projected = projectIsometric({
-      x:.1 + index * 2.16 + laneOffset / 60,
-      y:9.9 - index * 2.16 + laneOffset / 60,
-    })
+    const projected = projectIsometric(unprojectIsometric({
+      x:140 + index * 250,
+      y:620 - index * 70 - (index % 2) * 70,
+    }))
     positions.set(node.id,projected)
     placed.push(projected)
   })
@@ -65,21 +55,26 @@ export function createTopologyLayout(graph:ScenarioGraphDefinition):TopologyNode
     const node = graph.nodes.find(candidate => candidate.id === id)
     if (!node || !anchor) return
     const intended = index === 0
-      ? { x:anchor.x,y:anchor.y - 235 }
-      : index === 1
-        ? { x:anchor.x - 210,y:anchor.y - 360 }
-        : index === 2
-          ? { x:anchor.x,y:anchor.y - 470 }
-          : { x:anchor.x + 210,y:anchor.y - 360 }
+      ? { x:anchor.x + 250,y:anchor.y - 280 }
+      : { x:anchor.x + (index - 1) * 250,y:anchor.y - 540 }
     let projected = projectIsometric(unprojectIsometric(intended))
     let attempts = 0
     while (placed.some(existing => boxesOverlap(projected,existing)) && attempts < graph.nodes.length) {
-      projected = { ...projected,y:projected.y - 175 }
+      projected = { ...projected,y:projected.y - 270 }
       attempts += 1
     }
     positions.set(node.id,projected)
     placed.push(projected)
   })
+
+  for (const branch of graph.branches ?? []) {
+    const parent = positions.get(branch.anchorId)
+    if (!parent) throw new Error(`Missing branch anchor ${branch.anchorId} in ${graph.scenarioId}`)
+    const point = { x:parent.x,y:parent.y - 300 }
+    while (placed.some(existing => boxesOverlap(point,existing))) point.y -= 270
+    positions.set(branch.nodeId,point)
+    placed.push(point)
+  }
 
   return graph.nodes.flatMap((node,index) => {
     const position = positions.get(node.id)

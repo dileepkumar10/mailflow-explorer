@@ -1,4 +1,4 @@
-import { createDirectedEvent, type SimulationEvent } from './simulation-types'
+import { createDirectedEvent, stopAtFailure, type SimulationEvent } from './simulation-types'
 import type { ScenarioGraphDefinition } from './scenario-graph'
 
 function dnsEvent(
@@ -41,14 +41,12 @@ export function createDnsSimulation(graph:ScenarioGraphDefinition):SimulationEve
   if (graph.dnsMode === 'cached') {
     events.push(dnsEvent(graph,'dns-mx-cache-answer',resolverId,graph.dnsRequesterId,'dns-answer','response',
       'DNS answer · cached MX record',mxAnswer,'91 B',[graph.dnsTargetId]))
-    return events
-  }
-
-  if (!rootId || !tldId || !authoritativeId) {
-    throw new Error(`Uncached DNS graph ${graph.scenarioId} is missing delegation nodes`)
-  }
-
-  events.push(
+  } else {
+    const authority = graph.nodes.find(node => node.id === authoritativeId)
+    if (!rootId || !tldId || !authority) {
+      throw new Error(`Uncached DNS graph ${graph.scenarioId} is missing delegation nodes`)
+    }
+    events.push(
     dnsEvent(graph,'dns-root-query',resolverId,rootId,'dns-query','request',
       `DNS query · root referral for ${graph.dnsDomain}`,query,'75 B'),
     dnsEvent(graph,'dns-root-referral',rootId,resolverId,'dns-referral','response',
@@ -58,13 +56,27 @@ export function createDnsSimulation(graph:ScenarioGraphDefinition):SimulationEve
       `DNS query · TLD referral for ${graph.dnsDomain}`,query,'75 B'),
     dnsEvent(graph,'dns-tld-referral',tldId,resolverId,'dns-referral','response',
       `DNS referral · authoritative servers for ${graph.dnsDomain}`,
-      `Referral: ${graph.dnsDomain} NS ns1.${graph.dnsDomain} (illustrative)`,'91 B'),
+      `Referral: ${graph.dnsDomain} NS ${authority.step.hostname} (illustrative)`,'91 B'),
     dnsEvent(graph,'dns-authoritative-query',resolverId,authoritativeId,'dns-query','request',
       `DNS query · authoritative MX for ${graph.dnsDomain}`,query,'75 B'),
     dnsEvent(graph,'dns-authoritative-answer',authoritativeId,resolverId,'dns-answer','response',
       'DNS answer · authoritative MX record',mxAnswer,'91 B'),
     dnsEvent(graph,'dns-mx-answer',resolverId,graph.dnsRequesterId,'dns-answer','response',
       'DNS answer · MX record returned to sender',mxAnswer,'91 B',[graph.dnsTargetId]),
-  )
-  return events
+    )
+  }
+  const managed = dnsTarget.owner === 'microsoft'
+  for (const record of ['A','AAAA'] as const) {
+    const answer = managed ? `${record} Microsoft-managed address (not displayed)`
+      : record === 'A' ? `A ${dnsTarget.step.publicIp}`
+        : 'AAAA NOERROR / no IPv6 address in this example'
+    events.push(
+      dnsEvent(graph,`dns-${record.toLowerCase()}-query`,graph.dnsRequesterId,resolverId,'dns-query','request',
+        `DNS query · ${record} ${dnsTarget.step.hostname}`,`Q: ${record} ${dnsTarget.step.hostname}`,'75 B'),
+      dnsEvent(graph,`dns-${record.toLowerCase()}-answer`,resolverId,graph.dnsRequesterId,'dns-answer','response',
+        `DNS ${record} answer · ${graph.dnsMode === 'cached' ? 'cache hit' : 'recursive address lookup summarized'}`,
+        `Answer: ${answer} (illustrative)`,'91 B'),
+    )
+  }
+  return stopAtFailure(events)
 }
